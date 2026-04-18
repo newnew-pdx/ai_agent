@@ -67,3 +67,13 @@ prometheus:
 
 cls:
   mock-enabled: false
+
+app:
+  executor:
+    streaming:
+      core-pool-size: 8
+      max-pool-size: 16
+      queue-capacity: 50
+      keep-alive-seconds: 60
+      await-termination-seconds: 30
+      thread-name-prefix: chat-stream-
