@@ -14,8 +14,11 @@ import lombok.Getter;
 import lombok.Setter;
 import org.example.service.AiOpsService;
 import org.example.service.ChatService;
+import org.example.service.SessionInfo;
+import org.example.service.SessionService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.ai.chat.messages.Message;
 import org.springframework.ai.tool.ToolCallback;
 import org.springframework.ai.tool.ToolCallbackProvider;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -29,21 +32,15 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 import reactor.core.publisher.Flux;
 
 import java.io.IOException;
-import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.locks.ReentrantLock;
 
 @RestController
 @RequestMapping("/api")
 public class ChatController {
 
     private static final Logger logger = LoggerFactory.getLogger(ChatController.class);
-    private static final int MAX_WINDOW_SIZE = 6;
     private static final long CHAT_STREAM_TIMEOUT_MS = 300000L;
     private static final long AI_OPS_TIMEOUT_MS = 600000L;
 
@@ -54,13 +51,14 @@ public class ChatController {
     private ChatService chatService;
 
     @Autowired
+    private SessionService sessionService;
+
+    @Autowired
     private ToolCallbackProvider tools;
 
     @Autowired
     @Qualifier("streamingTaskExecutor")
     private TaskExecutor streamingTaskExecutor;
-
-    private final Map<String, SessionInfo> sessions = new ConcurrentHashMap<>();
 
     @PostMapping("/chat")
     public ResponseEntity<ApiResponse<ChatResponse>> chat(@RequestBody ChatRequest request) {
@@ -72,23 +70,12 @@ public class ChatController {
                 return ResponseEntity.ok(ApiResponse.success(ChatResponse.error("问题内容不能为空")));
             }
 
-            SessionInfo session = getOrCreateSession(request.getId());
-            List<Map<String, String>> history = session.getHistory();
-            logger.info("会话历史消息对数: {}", history.size() / 2);
+            ChatExecutionContext context = prepareChatExecutionContext(request, false);
+            String fullAnswer = chatService.executeChat(context.agent(), context.messages());
 
-            DashScopeApi dashScopeApi = chatService.createDashScopeApi();
-            DashScopeChatModel chatModel = chatService.createStandardChatModel(dashScopeApi);
-
-            chatService.logAvailableTools();
-            logger.info("开始 ReactAgent 对话（支持自动工具调用）");
-
-            String systemPrompt = chatService.buildSystemPrompt(history);
-            ReactAgent agent = chatService.createReactAgent(chatModel, systemPrompt);
-            String fullAnswer = chatService.executeChat(agent, request.getQuestion());
-
-            session.addMessage(request.getQuestion(), fullAnswer);
+            context.session().addMessage(request.getQuestion(), fullAnswer);
             logger.info("已更新会话历史 - SessionId: {}, 当前消息对数: {}",
-                    request.getId(), session.getMessagePairCount());
+                    request.getId(), context.session().getMessagePairCount());
 
             return ResponseEntity.ok(ApiResponse.success(ChatResponse.success(fullAnswer)));
         } catch (Exception e) {
@@ -106,9 +93,7 @@ public class ChatController {
                 return ResponseEntity.ok(ApiResponse.error("会话ID不能为空"));
             }
 
-            SessionInfo session = sessions.get(request.getId());
-            if (session != null) {
-                session.clearHistory();
+            if (sessionService.clearHistory(request.getId())) {
                 return ResponseEntity.ok(ApiResponse.success("会话历史已清空"));
             }
 
@@ -159,8 +144,9 @@ public class ChatController {
         try {
             logger.info("收到获取会话信息请求 - SessionId: {}", sessionId);
 
-            SessionInfo session = sessions.get(sessionId);
-            if (session != null) {
+            Optional<SessionInfo> sessionOptional = sessionService.getSession(sessionId);
+            if (sessionOptional.isPresent()) {
+                SessionInfo session = sessionOptional.get();
                 SessionInfoResponse response = new SessionInfoResponse();
                 response.setSessionId(sessionId);
                 response.setMessagePairCount(session.getMessagePairCount());
@@ -177,27 +163,14 @@ public class ChatController {
 
     private void handleChatStream(ChatRequest request, SseEmitter emitter) {
         try {
-            logger.info("收到 ReactAgent 对话请求 - SessionId: {}, Question: {}", request.getId(), request.getQuestion());
-
-            SessionInfo session = getOrCreateSession(request.getId());
-            List<Map<String, String>> history = session.getHistory();
-            logger.info("ReactAgent 会话历史消息对数: {}", history.size() / 2);
-
-            DashScopeApi dashScopeApi = chatService.createDashScopeApi();
-            DashScopeChatModel chatModel = chatService.createStandardChatModel(dashScopeApi);
-
-            chatService.logAvailableTools();
-            logger.info("开始 ReactAgent 流式对话（支持自动工具调用）");
-
-            String systemPrompt = chatService.buildSystemPrompt(history);
-            ReactAgent agent = chatService.createReactAgent(chatModel, systemPrompt);
+            ChatExecutionContext context = prepareChatExecutionContext(request, true);
             StringBuilder fullAnswerBuilder = new StringBuilder();
 
-            Flux<NodeOutput> stream = agent.stream(request.getQuestion());
+            Flux<NodeOutput> stream = context.agent().stream(context.messages());
             stream.subscribe(
                     output -> handleStreamOutput(output, emitter, fullAnswerBuilder),
                     error -> handleStreamError(error, emitter),
-                    () -> handleStreamComplete(request, emitter, session, fullAnswerBuilder)
+                    () -> handleStreamComplete(request, emitter, context.session(), fullAnswerBuilder)
             );
         } catch (Exception e) {
             logger.error("ReactAgent 对话初始化失败", e);
@@ -210,6 +183,29 @@ public class ChatController {
             }
             emitter.completeWithError(e);
         }
+    }
+
+    private ChatExecutionContext prepareChatExecutionContext(ChatRequest request, boolean streaming) {
+        logger.info("收到 ReactAgent 对话请求 - SessionId: {}, Question: {}", request.getId(), request.getQuestion());
+
+        SessionInfo session = sessionService.getOrCreateSession(request.getId());
+        List<Map<String, String>> history = session.getHistory();
+        logger.info("ReactAgent 会话历史消息对数: {}", history.size() / 2);
+
+        DashScopeApi dashScopeApi = chatService.createDashScopeApi();
+        DashScopeChatModel chatModel = chatService.createStandardChatModel(dashScopeApi);
+
+        chatService.logAvailableTools();
+        if (streaming) {
+            logger.info("开始 ReactAgent 流式对话（支持自动工具调用）");
+        } else {
+            logger.info("开始 ReactAgent 对话（支持自动工具调用）");
+        }
+
+        List<Message> messages = chatService.buildConversationMessages(history, request.getQuestion());
+        String systemPrompt = chatService.buildSystemPrompt();
+        ReactAgent agent = chatService.createReactAgent(chatModel, systemPrompt);
+        return new ChatExecutionContext(session, messages, agent);
     }
 
     private void handleStreamOutput(NodeOutput output, SseEmitter emitter, StringBuilder fullAnswerBuilder) {
@@ -367,87 +363,6 @@ public class ChatController {
         }
     }
 
-    private SessionInfo getOrCreateSession(String sessionId) {
-        if (sessionId == null || sessionId.isEmpty()) {
-            sessionId = UUID.randomUUID().toString();
-        }
-        return sessions.computeIfAbsent(sessionId, SessionInfo::new);
-    }
-
-    private static class SessionInfo {
-        private final String sessionId;
-        private final List<Map<String, String>> messageHistory;
-        private final long createTime;
-        private final ReentrantLock lock;
-
-        private SessionInfo(String sessionId) {
-            this.sessionId = sessionId;
-            this.messageHistory = new ArrayList<>();
-            this.createTime = System.currentTimeMillis();
-            this.lock = new ReentrantLock();
-        }
-
-        public void addMessage(String userQuestion, String aiAnswer) {
-            lock.lock();
-            try {
-                Map<String, String> userMsg = new HashMap<>();
-                userMsg.put("role", "user");
-                userMsg.put("content", userQuestion);
-                messageHistory.add(userMsg);
-
-                Map<String, String> assistantMsg = new HashMap<>();
-                assistantMsg.put("role", "assistant");
-                assistantMsg.put("content", aiAnswer);
-                messageHistory.add(assistantMsg);
-
-                int maxMessages = MAX_WINDOW_SIZE * 2;
-                while (messageHistory.size() > maxMessages) {
-                    messageHistory.remove(0);
-                    if (!messageHistory.isEmpty()) {
-                        messageHistory.remove(0);
-                    }
-                }
-
-                logger.debug("会话 {} 更新历史消息，当前消息对数: {}",
-                        sessionId, messageHistory.size() / 2);
-            } finally {
-                lock.unlock();
-            }
-        }
-
-        public List<Map<String, String>> getHistory() {
-            lock.lock();
-            try {
-                return new ArrayList<>(messageHistory);
-            } finally {
-                lock.unlock();
-            }
-        }
-
-        public void clearHistory() {
-            lock.lock();
-            try {
-                messageHistory.clear();
-                logger.info("会话 {} 历史消息已清空", sessionId);
-            } finally {
-                lock.unlock();
-            }
-        }
-
-        public int getMessagePairCount() {
-            lock.lock();
-            try {
-                return messageHistory.size() / 2;
-            } finally {
-                lock.unlock();
-            }
-        }
-
-        public long getCreateTime() {
-            return createTime;
-        }
-    }
-
     @Setter
     @Getter
     public static class ChatRequest {
@@ -547,5 +462,8 @@ public class ChatController {
             response.setMessage(message);
             return response;
         }
+    }
+
+    private record ChatExecutionContext(SessionInfo session, List<Message> messages, ReactAgent agent) {
     }
 }
