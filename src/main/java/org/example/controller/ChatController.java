@@ -84,6 +84,9 @@ public class ChatController {
         }
     }
 
+    /**
+     * 清空指定 session 的历史上下文，但保留 session 实例本身。
+     */
     @PostMapping("/chat/clear")
     public ResponseEntity<ApiResponse<String>> clearChatHistory(@RequestBody ClearRequest request) {
         try {
@@ -100,6 +103,29 @@ public class ChatController {
             return ResponseEntity.ok(ApiResponse.error("会话不存在"));
         } catch (Exception e) {
             logger.error("清空会话历史失败", e);
+            return ResponseEntity.ok(ApiResponse.error(e.getMessage()));
+        }
+    }
+
+    /**
+     * 彻底删除指定 session，会从 session 容器中移除该实例。
+     */
+    @PostMapping("/chat/delete")
+    public ResponseEntity<ApiResponse<String>> deleteSession(@RequestBody ClearRequest request) {
+        try {
+            logger.info("Delete session request received - SessionId: {}", request.getId());
+
+            if (request.getId() == null || request.getId().isEmpty()) {
+                return ResponseEntity.ok(ApiResponse.error("session id cannot be empty"));
+            }
+
+            if (sessionService.deleteSession(request.getId())) {
+                return ResponseEntity.ok(ApiResponse.success("session deleted"));
+            }
+
+            return ResponseEntity.ok(ApiResponse.error("session not found"));
+        } catch (Exception e) {
+            logger.error("Delete session failed", e);
             return ResponseEntity.ok(ApiResponse.error(e.getMessage()));
         }
     }

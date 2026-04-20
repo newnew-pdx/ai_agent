@@ -42,6 +42,7 @@ src/main/resources/
 - `POST /api/ai_ops`：AIOps 分析
 - `POST /api/upload`：上传知识库文件
 - `POST /api/chat/clear`：清空会话历史
+- `POST /api/chat/delete`：删除整个会话
 - `GET /api/chat/session/{sessionId}`：查看会话信息
 - `GET /milvus/health`：检查 Milvus 状态
 
