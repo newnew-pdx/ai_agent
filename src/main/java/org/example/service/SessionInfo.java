@@ -15,14 +15,16 @@ public class SessionInfo {
 
     // 当前会话 ID
     private final String sessionId;
-    // 会话历史消息，按 user / assistant 成对追加
+    // 最近几轮的原始问答历史，仍然按 user / assistant 成对保留
     private final List<Map<String, String>> messageHistory;
     // 会话创建时间
     private final long createTime;
     // 会话级锁，保证同一 session 的历史读写一致性
     private final ReentrantLock lock;
-    // 最大保留历史窗口（按消息对计算）
+    // 原始历史允许保留的最大消息对数，超过后转入摘要
     private final int maxWindowSize;
+    // 由摘要流程维护的长期记忆，保存被压缩掉的早期信息
+    private String conversationSummary;
 
     public SessionInfo(String sessionId, int maxWindowSize) {
         this.sessionId = sessionId;
@@ -30,33 +32,24 @@ public class SessionInfo {
         this.createTime = System.currentTimeMillis();
         this.lock = new ReentrantLock();
         this.maxWindowSize = maxWindowSize;
+        this.conversationSummary = "";
     }
 
     public void addMessage(String userQuestion, String aiAnswer) {
         lock.lock();
         try {
-            // 先写入用户问题
+            // 继续沿用“问答对”结构存储，方便后续按轮次压缩
             Map<String, String> userMsg = new HashMap<>();
             userMsg.put("role", "user");
             userMsg.put("content", userQuestion);
             messageHistory.add(userMsg);
 
-            // 再写入助手回答，保证历史结构始终按“问答对”追加
             Map<String, String> assistantMsg = new HashMap<>();
             assistantMsg.put("role", "assistant");
             assistantMsg.put("content", aiAnswer);
             messageHistory.add(assistantMsg);
 
-            // 超过窗口后，从最早的一组问答开始裁剪，避免上下文无限增长
-            int maxMessages = maxWindowSize * 2;
-            while (messageHistory.size() > maxMessages) {
-                messageHistory.remove(0);
-                if (!messageHistory.isEmpty()) {
-                    messageHistory.remove(0);
-                }
-            }
-
-            logger.debug("会话 {} 更新历史消息，当前消息对数: {}", sessionId, messageHistory.size() / 2);
+            logger.debug("Session {} updated, message pairs: {}", sessionId, getMessagePairCountUnsafe());
         } finally {
             lock.unlock();
         }
@@ -65,8 +58,12 @@ public class SessionInfo {
     public List<Map<String, String>> getHistory() {
         lock.lock();
         try {
-            // 返回历史快照，避免调用方直接持有内部列表引用
-            return new ArrayList<>(messageHistory);
+            // 返回快照而不是内部引用，避免调用方在锁外修改原始历史
+            List<Map<String, String>> snapshot = new ArrayList<>(messageHistory.size());
+            for (Map<String, String> message : messageHistory) {
+                snapshot.add(new HashMap<>(message));
+            }
+            return snapshot;
         } finally {
             lock.unlock();
         }
@@ -75,9 +72,9 @@ public class SessionInfo {
     public void clearHistory() {
         lock.lock();
         try {
-            // 仅清空历史内容，不销毁 SessionInfo 实例本身
             messageHistory.clear();
-            logger.info("会话 {} 历史消息已清空", sessionId);
+            conversationSummary = "";
+            logger.info("Session {} history cleared", sessionId);
         } finally {
             lock.unlock();
         }
@@ -86,7 +83,7 @@ public class SessionInfo {
     public int getMessagePairCount() {
         lock.lock();
         try {
-            return messageHistory.size() / 2;
+            return getMessagePairCountUnsafe();
         } finally {
             lock.unlock();
         }
@@ -94,5 +91,66 @@ public class SessionInfo {
 
     public long getCreateTime() {
         return createTime;
+    }
+
+    public String getConversationSummary() {
+        lock.lock();
+        try {
+            return conversationSummary;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    public boolean needsSummaryCompression() {
+        lock.lock();
+        try {
+            // 超过窗口后不再直接删前文，而是先交给摘要流程压缩
+            return getMessagePairCountUnsafe() > maxWindowSize;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    public List<Map<String, String>> getMessagesForSummary(int recentPairCountToKeep) {
+        lock.lock();
+        try {
+            // 只抽取“准备被移出窗口”的旧消息，最近几轮原文继续保留
+            int totalPairs = getMessagePairCountUnsafe();
+            int pairsToSummarize = Math.max(0, totalPairs - recentPairCountToKeep);
+            int messagesToSummarize = pairsToSummarize * 2;
+
+            List<Map<String, String>> snapshot = new ArrayList<>(messagesToSummarize);
+            for (int i = 0; i < messagesToSummarize; i++) {
+                snapshot.add(new HashMap<>(messageHistory.get(i)));
+            }
+            return snapshot;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    public void replaceSummaryAndTrimHistory(String newSummary, int recentPairCountToKeep) {
+        lock.lock();
+        try {
+            // 摘要更新成功后，再裁剪掉已经被压缩进长期记忆的旧消息
+            conversationSummary = newSummary == null ? "" : newSummary.trim();
+
+            int totalPairs = getMessagePairCountUnsafe();
+            int pairsToRemove = Math.max(0, totalPairs - recentPairCountToKeep);
+            int messagesToRemove = pairsToRemove * 2;
+            for (int i = 0; i < messagesToRemove && !messageHistory.isEmpty(); i++) {
+                messageHistory.remove(0);
+            }
+
+            logger.info("Session {} summary updated, kept recent pairs: {}, current pairs: {}",
+                    sessionId, recentPairCountToKeep, getMessagePairCountUnsafe());
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private int getMessagePairCountUnsafe() {
+        return messageHistory.size() / 2;
     }
 }

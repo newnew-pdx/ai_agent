@@ -27,7 +27,12 @@ import org.springframework.core.task.TaskExecutor;
 import org.springframework.core.task.TaskRejectedException;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
-import org.springframework.web.bind.annotation.*;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 import reactor.core.publisher.Flux;
 
@@ -60,60 +65,58 @@ public class ChatController {
     @Qualifier("streamingTaskExecutor")
     private TaskExecutor streamingTaskExecutor;
 
+    /**
+     * 非流式对话入口。
+     * 对话完成后不再直接裁剪旧历史，而是交给 sessionService 判断是否需要摘要压缩。
+     */
     @PostMapping("/chat")
     public ResponseEntity<ApiResponse<ChatResponse>> chat(@RequestBody ChatRequest request) {
         try {
-            logger.info("收到对话请求 - SessionId: {}, Question: {}", request.getId(), request.getQuestion());
+            logger.info("Received chat request - SessionId: {}, Question: {}", request.getId(), request.getQuestion());
 
             if (request.getQuestion() == null || request.getQuestion().trim().isEmpty()) {
-                logger.warn("问题内容为空");
-                return ResponseEntity.ok(ApiResponse.success(ChatResponse.error("问题内容不能为空")));
+                logger.warn("Question is empty");
+                return ResponseEntity.ok(ApiResponse.success(ChatResponse.error("question cannot be empty")));
             }
 
             ChatExecutionContext context = prepareChatExecutionContext(request, false);
             String fullAnswer = chatService.executeChat(context.agent(), context.messages());
 
-            context.session().addMessage(request.getQuestion(), fullAnswer);
-            logger.info("已更新会话历史 - SessionId: {}, 当前消息对数: {}",
+            sessionService.appendMessageAndSummarizeIfNeeded(context.session(), request.getQuestion(), fullAnswer);
+            logger.info("Session updated - SessionId: {}, message pairs: {}",
                     request.getId(), context.session().getMessagePairCount());
 
             return ResponseEntity.ok(ApiResponse.success(ChatResponse.success(fullAnswer)));
         } catch (Exception e) {
-            logger.error("对话失败", e);
+            logger.error("Chat failed", e);
             return ResponseEntity.ok(ApiResponse.success(ChatResponse.error(e.getMessage())));
         }
     }
 
-    /**
-     * 清空指定 session 的历史上下文，但保留 session 实例本身。
-     */
     @PostMapping("/chat/clear")
     public ResponseEntity<ApiResponse<String>> clearChatHistory(@RequestBody ClearRequest request) {
         try {
-            logger.info("收到清空会话历史请求 - SessionId: {}", request.getId());
+            logger.info("Received clear session request - SessionId: {}", request.getId());
 
             if (request.getId() == null || request.getId().isEmpty()) {
-                return ResponseEntity.ok(ApiResponse.error("会话ID不能为空"));
+                return ResponseEntity.ok(ApiResponse.error("session id cannot be empty"));
             }
 
             if (sessionService.clearHistory(request.getId())) {
-                return ResponseEntity.ok(ApiResponse.success("会话历史已清空"));
+                return ResponseEntity.ok(ApiResponse.success("session history cleared"));
             }
 
-            return ResponseEntity.ok(ApiResponse.error("会话不存在"));
+            return ResponseEntity.ok(ApiResponse.error("session not found"));
         } catch (Exception e) {
-            logger.error("清空会话历史失败", e);
+            logger.error("Clear session failed", e);
             return ResponseEntity.ok(ApiResponse.error(e.getMessage()));
         }
     }
 
-    /**
-     * 彻底删除指定 session，会从 session 容器中移除该实例。
-     */
     @PostMapping("/chat/delete")
     public ResponseEntity<ApiResponse<String>> deleteSession(@RequestBody ClearRequest request) {
         try {
-            logger.info("Delete session request received - SessionId: {}", request.getId());
+            logger.info("Received delete session request - SessionId: {}", request.getId());
 
             if (request.getId() == null || request.getId().isEmpty()) {
                 return ResponseEntity.ok(ApiResponse.error("session id cannot be empty"));
@@ -135,11 +138,11 @@ public class ChatController {
         SseEmitter emitter = new SseEmitter(CHAT_STREAM_TIMEOUT_MS);
 
         if (request.getQuestion() == null || request.getQuestion().trim().isEmpty()) {
-            logger.warn("问题内容为空");
+            logger.warn("Question is empty");
             try {
                 emitter.send(SseEmitter.event()
                         .name("message")
-                        .data(SseMessage.error("问题内容不能为空"), MediaType.APPLICATION_JSON));
+                        .data(SseMessage.error("question cannot be empty"), MediaType.APPLICATION_JSON));
                 emitter.complete();
             } catch (IOException e) {
                 emitter.completeWithError(e);
@@ -168,7 +171,7 @@ public class ChatController {
     @GetMapping("/chat/session/{sessionId}")
     public ResponseEntity<ApiResponse<SessionInfoResponse>> getSessionInfo(@PathVariable String sessionId) {
         try {
-            logger.info("收到获取会话信息请求 - SessionId: {}", sessionId);
+            logger.info("Received get session request - SessionId: {}", sessionId);
 
             Optional<SessionInfo> sessionOptional = sessionService.getSession(sessionId);
             if (sessionOptional.isPresent()) {
@@ -177,12 +180,14 @@ public class ChatController {
                 response.setSessionId(sessionId);
                 response.setMessagePairCount(session.getMessagePairCount());
                 response.setCreateTime(session.getCreateTime());
+                // 对外暴露当前的长期记忆，便于后续前端或调试接口观察摘要效果
+                response.setConversationSummary(session.getConversationSummary());
                 return ResponseEntity.ok(ApiResponse.success(response));
             }
 
-            return ResponseEntity.ok(ApiResponse.error("会话不存在"));
+            return ResponseEntity.ok(ApiResponse.error("session not found"));
         } catch (Exception e) {
-            logger.error("获取会话信息失败", e);
+            logger.error("Get session failed", e);
             return ResponseEntity.ok(ApiResponse.error(e.getMessage()));
         }
     }
@@ -199,36 +204,39 @@ public class ChatController {
                     () -> handleStreamComplete(request, emitter, context.session(), fullAnswerBuilder)
             );
         } catch (Exception e) {
-            logger.error("ReactAgent 对话初始化失败", e);
+            logger.error("Failed to initialize streaming chat", e);
             try {
                 emitter.send(SseEmitter.event()
                         .name("message")
                         .data(SseMessage.error(e.getMessage()), MediaType.APPLICATION_JSON));
             } catch (IOException ex) {
-                logger.error("发送错误消息失败", ex);
+                logger.error("Failed to send error message", ex);
             }
             emitter.completeWithError(e);
         }
     }
 
     private ChatExecutionContext prepareChatExecutionContext(ChatRequest request, boolean streaming) {
-        logger.info("收到 ReactAgent 对话请求 - SessionId: {}, Question: {}", request.getId(), request.getQuestion());
+        logger.info("Preparing ReactAgent chat - SessionId: {}, Question: {}", request.getId(), request.getQuestion());
 
         SessionInfo session = sessionService.getOrCreateSession(request.getId());
         List<Map<String, String>> history = session.getHistory();
-        logger.info("ReactAgent 会话历史消息对数: {}", history.size() / 2);
+        // 近期原始历史和长期摘要分开读取，后面按两层记忆一起注入给主模型
+        String conversationSummary = session.getConversationSummary();
+        logger.info("Session history pairs: {}, summary length: {}",
+                history.size() / 2, conversationSummary == null ? 0 : conversationSummary.length());
 
         DashScopeApi dashScopeApi = chatService.createDashScopeApi();
         DashScopeChatModel chatModel = chatService.createStandardChatModel(dashScopeApi);
 
         chatService.logAvailableTools();
         if (streaming) {
-            logger.info("开始 ReactAgent 流式对话（支持自动工具调用）");
+            logger.info("Starting ReactAgent streaming chat");
         } else {
-            logger.info("开始 ReactAgent 对话（支持自动工具调用）");
+            logger.info("Starting ReactAgent chat");
         }
 
-        List<Message> messages = chatService.buildConversationMessages(history, request.getQuestion());
+        List<Message> messages = chatService.buildConversationMessages(conversationSummary, history, request.getQuestion());
         String systemPrompt = chatService.buildSystemPrompt();
         ReactAgent agent = chatService.createReactAgent(chatModel, systemPrompt);
         return new ChatExecutionContext(session, messages, agent);
@@ -248,29 +256,29 @@ public class ChatController {
                     emitter.send(SseEmitter.event()
                             .name("message")
                             .data(SseMessage.content(chunk), MediaType.APPLICATION_JSON));
-                    logger.debug("发送流式内容: {}", chunk);
+                    logger.debug("Sent stream chunk: {}", chunk);
                 }
             } else if (type == OutputType.AGENT_MODEL_FINISHED) {
-                logger.info("模型输出完成");
+                logger.info("Model output finished");
             } else if (type == OutputType.AGENT_TOOL_FINISHED) {
-                logger.info("工具调用完成: {}", output.node());
+                logger.info("Tool invocation finished: {}", output.node());
             } else if (type == OutputType.AGENT_HOOK_FINISHED) {
-                logger.debug("Hook 执行完成: {}", output.node());
+                logger.debug("Hook finished: {}", output.node());
             }
         } catch (IOException e) {
-            logger.error("发送流式消息失败", e);
+            logger.error("Failed to send stream message", e);
             throw new RuntimeException(e);
         }
     }
 
     private void handleStreamError(Throwable error, SseEmitter emitter) {
-        logger.error("ReactAgent 流式对话失败", error);
+        logger.error("Streaming chat failed", error);
         try {
             emitter.send(SseEmitter.event()
                     .name("message")
                     .data(SseMessage.error(error.getMessage()), MediaType.APPLICATION_JSON));
         } catch (IOException ex) {
-            logger.error("发送错误消息失败", ex);
+            logger.error("Failed to send stream error", ex);
         }
         emitter.completeWithError(error);
     }
@@ -279,11 +287,12 @@ public class ChatController {
                                       StringBuilder fullAnswerBuilder) {
         try {
             String fullAnswer = fullAnswerBuilder.toString();
-            logger.info("ReactAgent 流式对话完成 - SessionId: {}, 答案长度: {}",
+            logger.info("Streaming chat finished - SessionId: {}, answer length: {}",
                     request.getId(), fullAnswer.length());
 
-            session.addMessage(request.getQuestion(), fullAnswer);
-            logger.info("已更新会话历史 - SessionId: {}, 当前消息对数: {}",
+            // 流式对话结束后与普通对话走同一套“写入 + 必要时摘要压缩”逻辑
+            sessionService.appendMessageAndSummarizeIfNeeded(session, request.getQuestion(), fullAnswer);
+            logger.info("Session updated - SessionId: {}, message pairs: {}",
                     request.getId(), session.getMessagePairCount());
 
             emitter.send(SseEmitter.event()
@@ -291,14 +300,14 @@ public class ChatController {
                     .data(SseMessage.done(), MediaType.APPLICATION_JSON));
             emitter.complete();
         } catch (IOException e) {
-            logger.error("发送完成消息失败", e);
+            logger.error("Failed to send completion message", e);
             emitter.completeWithError(e);
         }
     }
 
     private void handleAiOps(SseEmitter emitter) {
         try {
-            logger.info("收到 AI 智能运维请求 - 启动多 Agent 协作流程");
+            logger.info("Received AI Ops request, starting multi-agent workflow");
 
             DashScopeApi dashScopeApi = chatService.createDashScopeApi();
             DashScopeChatModel chatModel = DashScopeChatModel.builder()
@@ -321,18 +330,19 @@ public class ChatController {
             if (overAllStateOptional.isEmpty()) {
                 emitter.send(SseEmitter.event()
                         .name("message")
-                        .data(SseMessage.error("多 Agent 编排未获取到有效结果"), MediaType.APPLICATION_JSON));
+                        .data(SseMessage.error("multi-agent workflow did not return a valid result"),
+                                MediaType.APPLICATION_JSON));
                 emitter.complete();
                 return;
             }
 
             OverAllState state = overAllStateOptional.get();
-            logger.info("AI Ops 编排完成，开始提取最终报告...");
+            logger.info("AI Ops workflow finished, extracting final report");
 
             Optional<String> finalReportOptional = aiOpsService.extractFinalReport(state);
             if (finalReportOptional.isPresent()) {
                 String finalReportText = finalReportOptional.get();
-                logger.info("提取到 Planner 最终报告，长度: {}", finalReportText.length());
+                logger.info("Extracted final report, length: {}", finalReportText.length());
 
                 emitter.send(SseEmitter.event().name("message")
                         .data(SseMessage.content("\n\n" + "=".repeat(60) + "\n"), MediaType.APPLICATION_JSON));
@@ -349,23 +359,24 @@ public class ChatController {
 
                 emitter.send(SseEmitter.event().name("message")
                         .data(SseMessage.content("\n" + "=".repeat(60) + "\n\n"), MediaType.APPLICATION_JSON));
-                logger.info("最终报告已完整输出");
+                logger.info("Final report sent");
             } else {
-                logger.warn("未能提取到 Planner 最终报告");
+                logger.warn("Failed to extract planner final report");
                 emitter.send(SseEmitter.event().name("message")
-                        .data(SseMessage.content("多 Agent 流程已完成，但未能生成最终报告。"), MediaType.APPLICATION_JSON));
+                        .data(SseMessage.content("multi-agent workflow finished, but no final report was generated"),
+                                MediaType.APPLICATION_JSON));
             }
 
             emitter.send(SseEmitter.event().name("message").data(SseMessage.done(), MediaType.APPLICATION_JSON));
             emitter.complete();
-            logger.info("AI Ops 多 Agent 编排完成");
+            logger.info("AI Ops workflow completed");
         } catch (Exception e) {
-            logger.error("AI Ops 多 Agent 协作失败", e);
+            logger.error("AI Ops workflow failed", e);
             try {
                 emitter.send(SseEmitter.event().name("message")
-                        .data(SseMessage.error("AI Ops 流程失败: " + e.getMessage()), MediaType.APPLICATION_JSON));
+                        .data(SseMessage.error("AI Ops failed: " + e.getMessage()), MediaType.APPLICATION_JSON));
             } catch (IOException ex) {
-                logger.error("发送错误消息失败", ex);
+                logger.error("Failed to send AI Ops error", ex);
             }
             emitter.completeWithError(e);
         }
@@ -376,11 +387,11 @@ public class ChatController {
             streamingTaskExecutor.execute(task);
             return true;
         } catch (TaskRejectedException e) {
-            logger.warn("流式任务被拒绝，线程池已满", e);
+            logger.warn("Streaming task rejected because the pool is busy", e);
             try {
                 emitter.send(SseEmitter.event()
                         .name("message")
-                        .data(SseMessage.error("当前请求较多，请稍后再试"), MediaType.APPLICATION_JSON));
+                        .data(SseMessage.error("too many requests, please retry later"), MediaType.APPLICATION_JSON));
                 emitter.complete();
             } catch (IOException ioException) {
                 emitter.completeWithError(ioException);
@@ -415,6 +426,7 @@ public class ChatController {
         private String sessionId;
         private int messagePairCount;
         private long createTime;
+        private String conversationSummary;
     }
 
     @Setter
